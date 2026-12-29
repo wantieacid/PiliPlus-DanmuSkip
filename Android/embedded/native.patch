@@ -1,0 +1,177 @@
+--- a/android/app/src/main/kotlin/com/example/piliplus/MainActivity.kt
++++ b/android/app/src/main/kotlin/com/example/piliplus/MainActivity.kt
+@@ -7,6 +7,11 @@
+ import com.ryanheise.audioservice.AudioServiceActivity
+ 
+ class MainActivity : AudioServiceActivity() {
++    override fun configureFlutterEngine(engine: io.flutter.embedding.engine.FlutterEngine) {
++        super.configureFlutterEngine(engine)
++        cn.piliskip.core.Plugin.attach(engine)
++    }
++
+     override fun onConfigurationChanged(newConfig: Configuration) {
+         super.onConfigurationChanged(newConfig)
+         if (AndroidHelper.isFoldable) {
+--- a/lib/http/sponsor_block.dart
++++ b/lib/http/sponsor_block.dart
+@@ -1,4 +1,6 @@
+-import 'dart:convert' show jsonEncode;
++import 'dart:convert' show jsonEncode, jsonDecode;
++import 'dart:io' show Platform;
++import 'package:flutter/services.dart' show MethodChannel;
+ 
+ import 'package:PiliPlus/build_config.dart';
+ import 'package:PiliPlus/common/constants.dart';
+@@ -79,6 +81,18 @@
+     required String bvid,
+     required int cid,
+   }) async {
++    if (Platform.isAndroid && _blockServer == SponsorBlockApi.server) {
++      try {
++        const channel = MethodChannel('cn.piliskip/resolve');
++        final data = await channel.invokeMethod<String>('resolve', {
++          'bv': bvid, 'cid': cid.toString(),
++        }).timeout(const Duration(seconds: 8));
++        final list = jsonDecode(data ?? '[]') as List;
++        return Success(list.map((e) => SegmentItemModel.fromJson(e)).toList());
++      } catch (_) {
++        // If the Android bridge is unavailable, use the original API.
++      }
++    }
+     final res = await _get(
+       SponsorBlockApi.skipSegments,
+       queryParameters: {'videoID': bvid, 'cid': cid},
+--- a/lib/utils/storage_pref.dart
++++ b/lib/utils/storage_pref.dart
+@@ -117,7 +117,7 @@
+     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
+     if (list == null || list.length > SegmentType.values.length) {
+       return SegmentType.values
+-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
++          .map((i) => Pair(first: i, second: Platform.isAndroid && i != SegmentType.sponsor ? SkipType.disable : SkipType.skipOnce))
+           .toList();
+     }
+     return SegmentType.values
+@@ -348,7 +348,7 @@
+   );
+ 
+   static bool get blockTrack =>
+-      _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
++      _setting.get(SettingBoxKey.blockTrack, defaultValue: !Platform.isAndroid && !kDebugMode);
+ 
+   static bool get checkDynamic =>
+       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);
+@@ -794,7 +794,7 @@
+       _setting.get(SettingBoxKey.autoPiP, defaultValue: false);
+ 
+   static bool get enableSponsorBlock =>
+-      _setting.get(SettingBoxKey.enableSponsorBlock, defaultValue: false);
++      _setting.get(SettingBoxKey.enableSponsorBlock, defaultValue: Platform.isAndroid);
+ 
+   static bool get enableHA =>
+       _setting.get(SettingBoxKey.enableHA, defaultValue: true);
+--- a/lib/pages/setting/models/extra_settings.dart
++++ b/lib/pages/setting/models/extra_settings.dart
+@@ -66,11 +66,11 @@
+   SplitModel(
+     normalModel: const NormalModel.split(
+       title: '空降助手',
+-      subtitle: '点击配置',
++      subtitle: '默认服务器下自动合并弹幕与社区赞助标记',
+       leading: Icon(CustomIcons.shield_play_arrow),
+     ),
+     switchModel: SwitchModel.split(
+-      defaultVal: false,
++      defaultVal: Pref.enableSponsorBlock,
+       setKey: SettingBoxKey.enableSponsorBlock,
+       onTap: (context) => Get.toNamed('/sponsorBlock'),
+     ),
+--- a/lib/pages/sponsor_block/block_mixin.dart
++++ b/lib/pages/sponsor_block/block_mixin.dart
+@@ -37,6 +37,7 @@
+ 
+ mixin BlockMixin on GetxController {
+   int? _lastBlockPos;
++  int _blockGeneration = 0;
+   BlockConfigMixin get blockConfig;
+   StreamSubscription<Duration>? _blockListener;
+   StreamSubscription<Duration>? get blockListener => _blockListener;
+@@ -65,7 +66,9 @@
+   }) async {
+     resetBlock();
+ 
++    final generation = _blockGeneration;
+     final result = await SponsorBlock.getSkipSegments(bvid: bvid, cid: cid);
++    if (isClosed || generation != _blockGeneration) return;
+     switch (result) {
+       case Success<List<SegmentItemModel>>(:final response):
+         handleSBData(response);
+@@ -81,8 +84,9 @@
+     if (isClosed) return;
+     if (_segmentList.isNotEmpty) {
+       _blockListener?.cancel();
++      final generation = _blockGeneration;
+       await player?.stream.buffer.first;
+-      if (isClosed) return;
++      if (isClosed || generation != _blockGeneration) return;
+       _blockListener = player?.stream.position.listen(_onPosChanged);
+     }
+   }
+@@ -227,7 +231,7 @@
+     if (autoPlay && Pref.blockToast) {
+       _showBlockToast('已跳过${item.segmentType.shortTitle}片段');
+     }
+-    if (isBlock && Pref.blockTrack) {
++    if (isBlock && Pref.blockTrack && !item.uuid.startsWith('danmu-') && !item.uuid.startsWith('community-')) {
+       SponsorBlock.viewedVideoSponsorTime(item.uuid);
+     }
+   }
+@@ -258,6 +262,14 @@
+   }
+ 
+   void _showVoteDialog(SegmentModel segment) {
++    if (segment.uuid.startsWith('danmu-')) {
++      _showBlockToast('来自多人弹幕指路，开始时间按弹幕出现位置估算');
++      return;
++    }
++    if (segment.uuid.startsWith('community-')) {
++      _showBlockToast('来自空降助手社区，本地合并的片段不支持投票');
++      return;
++    }
+     showDialog(
+       context: Get.context!,
+       builder: (context) => SimpleDialog(
+@@ -444,6 +456,7 @@
+   }
+ 
+   void resetBlock() {
++    _blockGeneration++;
+     cancelBlockListener();
+     _lastBlockPos = null;
+     videoLabel?.value = '';
+--- a/android/build.gradle.kts
++++ b/android/build.gradle.kts
+@@ -23,6 +23,7 @@
+         if (project.extensions.findByName("android") != null) {
+             val androidExtension =
+                 project.extensions.getByName("android") as com.android.build.gradle.BaseExtension
++            androidExtension.buildToolsVersion = "36.1.0"
+ 
+             if (androidExtension.namespace == null) {
+                 androidExtension.namespace = project.group.toString()
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -66,11 +66,11 @@
+         }
+         release {
+             if (project.hasProperty("dev")) {
+-                applicationIdSuffix = ".dev"
++                applicationIdSuffix = ".danmuskip"
+                 resValue(
+                     type = "string",
+                     name = "app_name",
+-                    value = "PiliPlus dev",
++                    value = "PiliPlus 弹幕空降",
+                 )
+             }
+             proguardFiles(
